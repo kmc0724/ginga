@@ -9,6 +9,43 @@ internal sealed record ShellProfile(string Name, string Executable, string[] Arg
 
 internal static class ShellSession
 {
+    private static readonly Lazy<string> zshIntegration = new(CreateZshIntegration);
+
+    private static string CreateZshIntegration()
+    {
+        string directory = Directory.CreateTempSubdirectory("ginga-zsh-").FullName;
+        File.WriteAllText(Path.Combine(directory, ".zshrc"), """
+            # Keep Ginga's stock zsh startup and load only these hooks.
+            unsetopt rcs
+            if [[ -n ${GINGA_ORIGINAL_ZDOTDIR_SET-} ]]; then
+                export ZDOTDIR=$GINGA_ORIGINAL_ZDOTDIR
+            else
+                unset ZDOTDIR
+            fi
+            unset GINGA_ORIGINAL_ZDOTDIR_SET GINGA_ORIGINAL_ZDOTDIR
+            _ginga_preexec() {
+                _ginga_command_running=1
+                printf '\033]133;C\007'
+            }
+            _ginga_precmd() {
+                local result=$?
+                if [[ -n ${_ginga_command_running-} ]]; then
+                    printf '\033]133;D;%s\007' "$result"
+                    unset _ginga_command_running
+                fi
+                printf '\033]133;A\007'
+            }
+            preexec_functions+=(_ginga_preexec)
+            precmd_functions+=(_ginga_precmd)
+            """);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try { Directory.Delete(directory, recursive: true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        };
+        return directory;
+    }
+
     public static bool KeepOutputOnExit(ShellProfile profile)
     {
         if (profile.Name == "Command Prompt")
@@ -60,9 +97,34 @@ internal static class ShellSession
         powerShell ??= Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
         if (File.Exists(powerShell))
         {
-            const string prompt = "${function:ginga_original_prompt} = ${function:prompt}; "
-                + "function global:prompt { $p = (Get-Location).ProviderPath; "
-                + "if ($p) { [Console]::Write(\"$([char]27)]9;9;$p$([char]7)\") }; ginga_original_prompt }";
+            const string prompt = """
+                $global:gingaOriginalPrompt = ${function:prompt}
+                $global:gingaOriginalReadLine = ${function:PSConsoleHostReadLine}
+                if ($global:gingaOriginalReadLine) {
+                    function global:PSConsoleHostReadLine {
+                        $line = $global:gingaOriginalReadLine.InvokeReturnAsIs()
+                        if (-not [string]::IsNullOrWhiteSpace($line)) {
+                            $global:gingaCommandRunning = $true
+                            [Console]::Write("$([char]27)]133;C$([char]7)")
+                        }
+                        $line
+                    }
+                }
+                function global:prompt {
+                    $succeeded = $?
+                    if ($global:gingaCommandRunning) {
+                        $result = if ($succeeded) { 0 } else { 1 }
+                        [Console]::Write("$([char]27)]133;D;$result$([char]7)")
+                        $global:gingaCommandRunning = $false
+                    }
+                    $p = (Get-Location).ProviderPath
+                    if ($p) { [Console]::Write("$([char]27)]9;9;$p$([char]7)") }
+                    if ($global:gingaOriginalReadLine) {
+                        [Console]::Write("$([char]27)]133;A$([char]7)")
+                    }
+                    & $global:gingaOriginalPrompt
+                }
+                """;
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(prompt));
             profiles.Add(new("PowerShell", powerShell, ["-NoLogo", "-NoExit", "-EncodedCommand", encoded]));
         }
@@ -88,6 +150,18 @@ internal static class ShellSession
         }
         if (commandPrompt && environment["PROMPT"].Length > 0)
             environment["PROMPT"] += "$E]133;B$E\\";
+        string[] arguments = profile.Arguments;
+        if (OperatingSystem.IsMacOS() && profile.Executable == "/bin/zsh" && arguments.SequenceEqual(new[] { "-f", "-i" }))
+        {
+            string? original = environment.GetValueOrDefault("ZDOTDIR") ?? Environment.GetEnvironmentVariable("ZDOTDIR");
+            if (original is not null)
+            {
+                environment["GINGA_ORIGINAL_ZDOTDIR_SET"] = "1";
+                environment["GINGA_ORIGINAL_ZDOTDIR"] = original;
+            }
+            environment["ZDOTDIR"] = zshIntegration.Value;
+            arguments = ["-d", "-i"];
+        }
         string locale = environment.GetValueOrDefault("LANG", "en_US.UTF-8");
         string characterLocale = environment.GetValueOrDefault("LC_CTYPE", "en_US.UTF-8");
         string[] localeArguments = environment.ContainsKey("LC_ALL") ? [] : ["-u", "LC_ALL"];
@@ -102,8 +176,8 @@ internal static class ShellSession
             UseAsyncIo = OperatingSystem.IsWindows(),
             // Remove inherited LC_ALL before starting zsh so LC_CTYPE can enable UTF-8 editing.
             CommandLine = OperatingSystem.IsMacOS()
-                ? [.. localeArguments, $"LANG={locale}", $"LC_CTYPE={characterLocale}", profile.Executable, .. profile.Arguments]
-                : profile.Arguments,
+                ? [.. localeArguments, $"LANG={locale}", $"LC_CTYPE={characterLocale}", profile.Executable, .. arguments]
+                : arguments,
             // cmd parses the command after /C or /K itself, including its original quotes and operators.
             VerbatimCommandLine = commandPrompt,
             Environment = environment

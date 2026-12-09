@@ -9,18 +9,41 @@ using Avalonia.Media;
 
 namespace Ginga;
 
-internal sealed class TerminalWindow : Window
+internal sealed partial class TerminalWindow : Window
 {
     private sealed class SessionTab(Grid view, TerminalPane first, ShellProfile profile, string directory, string name)
     {
         public Grid View { get; } = view;
-        public TerminalPane First { get; set; } = first;
         public ShellProfile Profile { get; } = profile;
         public string Directory { get; } = directory;
         public string Name { get; set; } = name;
-        public TerminalPane? Second { get; set; }
         public Dictionary<TerminalPane, Border> Frames { get; } = [];
         public TerminalPane FocusedPane { get; set; } = first;
+        public Border? ZoomedFrame { get; set; }
+        public Grid? ZoomParent { get; set; }
+        public Control Root => View.Children[0];
+    }
+
+    private sealed class SplitGrid(Orientation direction) : Grid
+    {
+        public Orientation Direction { get; } = direction;
+        public Control First => Children[0];
+        public Control Second => Children[2];
+
+        public double Ratio
+        {
+            get
+            {
+                double first = Direction == Orientation.Horizontal ? ColumnDefinitions[0].ActualWidth : RowDefinitions[0].ActualHeight;
+                double second = Direction == Orientation.Horizontal ? ColumnDefinitions[2].ActualWidth : RowDefinitions[2].ActualHeight;
+                if (first + second <= 0)
+                {
+                    first = Direction == Orientation.Horizontal ? ColumnDefinitions[0].Width.Value : RowDefinitions[0].Height.Value;
+                    second = Direction == Orientation.Horizontal ? ColumnDefinitions[2].Width.Value : RowDefinitions[2].Height.Value;
+                }
+                return Math.Clamp(first / (first + second), .05, .95);
+            }
+        }
     }
 
     private readonly IReadOnlyList<ShellProfile> profiles = ShellSession.Profiles();
@@ -30,12 +53,16 @@ internal sealed class TerminalWindow : Window
     private readonly StackPanel tabBar = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
     private readonly StackPanel searchBar = new() { Orientation = Orientation.Horizontal, Spacing = 6, IsVisible = false };
     private readonly TextBox query = new() { PlaceholderText = "Find in output", Width = 200 };
+    private readonly CheckBox matchCase = new() { Content = "Aa" };
+    private readonly CheckBox regexSearch = new() { Content = ".*" };
+    private readonly CheckBox tabSearch = new() { Content = "All panes" };
     private readonly TextBlock searchStatus = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly Button splitButton;
     private readonly TextBlock sessionStatus = StatusText();
     private readonly TextBlock sessionShell = StatusText();
     private readonly TextBlock sessionEncoding = StatusText();
     private readonly TextBlock sessionGrid = StatusText();
+    private readonly TextBlock commandStatus = StatusText();
     private sealed record WindowCommand(string Id, string Label, string DefaultShortcut, Action Run);
     private readonly WindowCommand[] commands;
     private Dictionary<KeyGesture, WindowCommand> shortcuts = [];
@@ -44,7 +71,9 @@ internal sealed class TerminalWindow : Window
     private WindowState previousWindowState = WindowState.Normal;
     private int tabNumber;
 
-    public TerminalWindow()
+    public TerminalWindow() : this(null) { }
+
+    private TerminalWindow(WorkspaceLayout? startupLayout)
     {
         Title = "Ginga";
         Width = 980;
@@ -81,10 +110,30 @@ internal sealed class TerminalWindow : Window
             new("focus-pane", "Focus other pane", OperatingSystem.IsWindows() ? "Ctrl+Shift+F6" : "F6", FocusOtherPane),
             new("split-horizontal", "Split side by side", "", () => OpenSplit(Orientation.Horizontal)),
             new("split-vertical", "Split top and bottom", "", () => OpenSplit(Orientation.Vertical)),
-            new("close-split", "Close split", "", () => { if (active?.Second is not null) Split(); }),
+            new("close-split", "Close active split", "", () =>
+            {
+                if (active is { Frames.Count: > 1 } tab && activePane is { ReadOnly: false } pane)
+                    CloseSplitPane(tab, pane);
+            }),
+            new("zoom-pane", "Toggle pane zoom", "", TogglePaneZoom),
+            new("read-only-pane", "Toggle read-only pane", "", ToggleReadOnlyPane),
+            new("focus-pane-left", "Focus pane left", $"{modifier}+F7", () => FocusPaneDirection(-1, 0)),
+            new("focus-pane-right", "Focus pane right", $"{modifier}+F8", () => FocusPaneDirection(1, 0)),
+            new("focus-pane-up", "Focus pane up", $"{modifier}+F9", () => FocusPaneDirection(0, -1)),
+            new("focus-pane-down", "Focus pane down", $"{modifier}+F10", () => FocusPaneDirection(0, 1)),
             new("rename-tab", "Rename tab", "", async () => { if (active is { } tab) await RenameTabAsync(tab); }),
             new("tab-left", "Move tab left", "", () => { if (active is { } tab) MoveTab(tab, -1); }),
             new("tab-right", "Move tab right", "", () => { if (active is { } tab) MoveTab(tab, 1); }),
+            new("previous-command", "Jump to previous command", "", () => activePane?.JumpToCommand(false)),
+            new("next-command", "Jump to next command", "", () => activePane?.JumpToCommand(true)),
+            new("copy-command-output", "Copy last command output", "", async () =>
+            {
+                if (activePane is { HasCommandIntegration: true } pane)
+                    await pane.CopyLastCommandOutputAsync();
+            }),
+            new("notify-command", "Notify when command finishes", "", ToggleCommandNotification),
+            new("open-source-location", "Open source location in editor…", "", async () => await OpenSourceLocationAsync()),
+            new("workspaces", "Workspaces…", "", async () => await ShowWorkspacesAsync()),
             new("shell-settings", "Shell settings", "", async () => await ConfigureAsync(true)),
             new("shortcut-settings", "Keyboard shortcuts", "", async () => await ConfigureShortcutsAsync())
         ];
@@ -106,6 +155,7 @@ internal sealed class TerminalWindow : Window
         var newMenu = new ContextMenu();
         newMenu.Items.Add(MenuAction("New terminal…", async () => await ConfigureAsync(false)));
         newMenu.Items.Add(MenuAction("New tab in current folder", async () => await AddTabHereAsync()));
+        newMenu.Items.Add(MenuAction("Workspaces…", async () => await ShowWorkspacesAsync()));
         more.Click += (_, _) => newMenu.Open(more);
         add.ContextMenu = new ContextMenu();
         add.ContextMenu.Items.Add(MenuAction("New tab in current folder", async () => await AddTabHereAsync()));
@@ -140,6 +190,14 @@ internal sealed class TerminalWindow : Window
         chrome.Children.Add(tabsScroll);
 
         searchBar.Children.Add(query);
+        foreach (var option in new[] { matchCase, regexSearch, tabSearch })
+        {
+            option.IsCheckedChanged += (_, _) => ResetSearch();
+            searchBar.Children.Add(option);
+        }
+        ToolTip.SetTip(matchCase, "Match case");
+        ToolTip.SetTip(regexSearch, "Use a regular expression");
+        query.TextChanged += (_, _) => ResetSearch();
         searchBar.Children.Add(IconButton("↑", "Previous match", () => Search(false)));
         searchBar.Children.Add(IconButton("↓", "Next match", () => Search(true)));
         searchBar.Children.Add(IconButton("×", "Close search", HideSearch));
@@ -166,7 +224,10 @@ internal sealed class TerminalWindow : Window
         var footer = MakeStatusBar();
         DockPanel.SetDock(footer, Dock.Bottom);
         root.Children.Add(header);
-        root.Children.Add(searchBar);
+        var searchScroll = new ScrollViewer { Content = searchBar, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        DockPanel.SetDock(searchScroll, Dock.Top);
+        root.Children.Add(searchScroll);
         root.Children.Add(footer);
         root.Children.Add(sessions);
         Content = root;
@@ -182,12 +243,26 @@ internal sealed class TerminalWindow : Window
         AddHandler(KeyDownEvent, (_, args) =>
         {
             if (!shortcuts.TryGetValue(new KeyGesture(args.Key, args.KeyModifiers), out var command)
-                || (command.Id == "focus-pane" && active?.Second is null))
+                || (command.Id == "focus-pane" && active is not { Frames.Count: > 1 }))
                 return;
             command.Run();
             args.Handled = true;
         }, RoutingStrategies.Tunnel);
-        Opened += (_, _) => AddDefaultTab();
+        Opened += (_, _) =>
+        {
+            if (startupLayout is null)
+                AddDefaultTab();
+            else
+                OpenWorkspace(startupLayout);
+        };
+        Closing += (_, args) =>
+        {
+            if (tabs.Any(tab => tab.Frames.Keys.Any(pane => pane.ReadOnly)))
+            {
+                args.Cancel = true;
+                commandStatus.Text = "Unlock read-only panes before closing";
+            }
+        };
         Closed += (_, _) =>
         {
             foreach (var tab in tabs)
@@ -239,7 +314,7 @@ internal sealed class TerminalWindow : Window
         DockPanel.SetDock(right, Dock.Right);
         footer.Children.Add(right);
         footer.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12,
-            Children = { sessionStatus, sessionShell } });
+            Children = { sessionStatus, sessionShell, commandStatus } });
         return Surface(footer, new Thickness(0, 1, 0, 0));
     }
 
@@ -248,7 +323,8 @@ internal sealed class TerminalWindow : Window
         var pane = activePane;
         sessionStatus.Text = pane is null ? "No session" : "●  " + pane.SessionStatus;
         sessionStatus[!TextBlock.ForegroundProperty] = GingaTheme.Color(pane?.SessionStatus == "Local session" ? "Success" : "Muted");
-        sessionShell.Text = pane?.ShellName;
+        sessionShell.Text = pane is null ? "" : pane.ShellName + (pane.ReadOnly ? " · Read-only" : "")
+            + (active?.ZoomedFrame is not null ? " · Zoom" : "");
         sessionEncoding.Text = pane?.TerminalEncoding;
         sessionGrid.Text = pane?.GridSize;
     }
@@ -283,7 +359,7 @@ internal sealed class TerminalWindow : Window
             return;
         string folder = await pane.GetWorkingDirectoryAsync();
         if (tabs.Contains(tab) && IsVisible)
-            AddTab(tab.Profile, folder);
+            AddTab(pane.Profile, folder);
     }
 
     private void AddTab(ShellProfile profile, string directory)
@@ -306,6 +382,10 @@ internal sealed class TerminalWindow : Window
                 UpdateStatus();
         };
         pane.ShellExited += () => CloseExitedPane(pane);
+        pane.CommandCompleted += status =>
+        {
+            commandStatus.Text = status is int exitCode ? $"Command finished ({exitCode})" : "Command finished";
+        };
         pane.FindRequested += () =>
         {
             if (activePane == pane)
@@ -318,7 +398,7 @@ internal sealed class TerminalWindow : Window
         };
         pane.GotFocus += (_, _) =>
         {
-            if (active is { } tab && (tab.First == pane || tab.Second == pane))
+            if (active is { } tab && tab.Frames.ContainsKey(pane))
             {
                 activePane = pane;
                 tab.FocusedPane = pane;
@@ -331,7 +411,7 @@ internal sealed class TerminalWindow : Window
     private void SelectTab(SessionTab tab)
     {
         active = tab;
-        ToolTip.SetTip(splitButton, tab.Second is null ? "Split terminal" : "Close split");
+        ResetSearch();
         foreach (var item in tabs)
             item.View.IsVisible = item == active;
         RefreshTabs();
@@ -343,29 +423,45 @@ internal sealed class TerminalWindow : Window
     private void UpdateTitle()
     {
         Title = activePane?.ShellTitle is { } title ? $"{title} — Ginga" : "Ginga";
-        foreach (var tab in tabs)
-        {
-            foreach (var (pane, frame) in tab.Frames)
-            {
-                if (pane == activePane)
-                    frame.Classes.Add("active");
-                else
-                    frame.Classes.Remove("active");
-            }
-        }
         UpdateStatus();
+    }
+
+    private void ToggleCommandNotification()
+    {
+        if (activePane is not { HasCommandIntegration: true } pane)
+        {
+            commandStatus.Text = "Shell command markers unavailable";
+            return;
+        }
+        pane.NotifyOnCompletion = !pane.NotifyOnCompletion;
+        commandStatus.Text = pane.NotifyOnCompletion ? "Waiting for command to finish" : "";
+    }
+
+    private void ToggleReadOnlyPane()
+    {
+        if (activePane is not { } pane)
+            return;
+        pane.ReadOnly = !pane.ReadOnly;
+        UpdateTitle();
     }
 
     private Border FramePane(SessionTab tab, TerminalPane pane)
     {
-        var frame = new Border { Child = pane, BorderThickness = new Thickness(2, 0, 0, 0) };
-        frame.Classes.Add("ginga-pane");
+        var frame = new Border { Child = pane };
         tab.Frames.Add(pane, frame);
         var outputMenu = new ContextMenu();
         outputMenu.Items.Add(MenuAction("Copy", async () => await pane.CopyOutputAsync()));
         outputMenu.Items.Add(MenuAction("Paste", async () => await pane.PasteInputAsync()));
         outputMenu.Items.Add(MenuAction("Select all", pane.SelectAllOutput));
-        outputMenu.Items.Add(MenuAction("Find", ShowSearch));
+        outputMenu.Items.Add(MenuAction("Find", () => { FocusPane(tab, pane); ShowSearch(); }));
+        outputMenu.Items.Add(MenuAction("Open source location in editor…", async () => await OpenSourceLocationAsync(pane)));
+        var readOnly = MenuAction("Make read-only", () =>
+        {
+            pane.ReadOnly = !pane.ReadOnly;
+            UpdateTitle();
+        });
+        outputMenu.Items.Add(readOnly);
+        outputMenu.Opening += (_, _) => readOnly.Header = pane.ReadOnly ? "Allow input" : "Make read-only";
         outputMenu.Opening += (_, _) => ((MenuItem)outputMenu.Items[0]!).IsEnabled = pane.HasOutputSelection;
         frame.AddHandler(KeyDownEvent, (_, args) =>
         {
@@ -393,7 +489,7 @@ internal sealed class TerminalWindow : Window
     {
         foreach (var (pane, frame) in tab.Frames)
         {
-            if (tab.Second is null)
+            if (tab.Frames.Count == 1)
             {
                 if (frame.Child is DockPanel previous)
                     previous.Children.Remove(pane);
@@ -406,7 +502,7 @@ internal sealed class TerminalWindow : Window
             var title = StatusText();
             title.Text = pane.ShellName;
             var bar = new DockPanel { Height = 30, Margin = new Thickness(8, 0, 4, 0) };
-            var close = IconButton("×", $"Close {pane.ShellName} pane", () => CloseSplitPane(tab, pane));
+            var close = IconButton("×", $"Close {pane.ShellName} pane", () => TryCloseSplit(tab, pane));
             DockPanel.SetDock(close, Dock.Right);
             bar.Children.Add(close);
             bar.Children.Add(title);
@@ -455,8 +551,8 @@ internal sealed class TerminalWindow : Window
             menu.Items.Add(MenuAction("Move right", () => MoveTab(item, 1), index < tabs.Count - 1));
             select.ContextMenu = menu;
             header.Children.Add(select);
-            header.Children.Add(IconButton("×", $"Close {item.Name}", () => CloseTab(item)));
-            var tabFrame = new Border { BorderThickness = new Thickness(0, 2, 0, 0), Child = header };
+            header.Children.Add(IconButton("×", $"Close {item.Name}", () => { if (item.Frames.Keys.Any(pane => pane.ReadOnly)) commandStatus.Text = "Unlock read-only panes before closing"; else CloseTab(item); }));
+            var tabFrame = new Border { BorderThickness = new Thickness(0, 0, 0, 2), Child = header };
             tabFrame.Classes.Add("ginga-tab");
             if (item == active)
                 tabFrame.Classes.Add("active");
@@ -535,11 +631,11 @@ internal sealed class TerminalWindow : Window
 
     private void CloseExitedPane(TerminalPane pane)
     {
-        var tab = tabs.FirstOrDefault(item => item.First == pane || item.Second == pane);
+        var tab = tabs.FirstOrDefault(item => item.Frames.ContainsKey(pane));
         if (tab is null)
             return;
 
-        if (tab.Second is not null)
+        if (tab.Frames.Count > 1)
         {
             CloseSplitPane(tab, pane);
             return;
@@ -552,101 +648,182 @@ internal sealed class TerminalWindow : Window
 
     private static void ClosePanes(SessionTab tab)
     {
-        tab.First.CloseSession();
-        tab.Second?.CloseSession();
+        foreach (var pane in tab.Frames.Keys)
+            pane.CloseSession();
     }
 
-    private void Split()
+    private static void ReplaceVisual(Grid parent, Control old, Control replacement)
     {
-        if (active is not { } tab)
-            return;
-        if (tab.Second is { } previous)
-        {
-            CloseSplitPane(tab, previous);
-            return;
-        }
-        OpenSplit(Orientation.Horizontal);
+        int index = parent.Children.IndexOf(old);
+        Grid.SetRow(replacement, Grid.GetRow(old));
+        Grid.SetColumn(replacement, Grid.GetColumn(old));
+        parent.Children.RemoveAt(index);
+        parent.Children.Insert(index, replacement);
+    }
+
+    private void TryCloseSplit(SessionTab tab, TerminalPane pane)
+    {
+        if (pane.ReadOnly)
+            commandStatus.Text = "Unlock this read-only pane before closing";
+        else
+            CloseSplitPane(tab, pane);
     }
 
     private void CloseSplitPane(SessionTab tab, TerminalPane pane)
     {
-        var survivor = tab.First == pane ? tab.Second! : tab.First;
-        pane.CloseSession();
-        var survivorFrame = tab.Frames[survivor];
+        RestorePaneZoom(tab);
+        var frame = tab.Frames[pane];
+        var branch = (SplitGrid)frame.Parent!;
+        var parent = (Grid)branch.Parent!;
+        var survivor = branch.First == frame ? branch.Second : branch.First;
+        branch.Children.Remove(survivor);
+        ReplaceVisual(parent, branch, survivor);
+        branch.Children.Clear();
         tab.Frames.Remove(pane);
-        for (int i = tab.View.Children.Count - 1; i >= 0; i--)
-        {
-            if (tab.View.Children[i] != survivorFrame)
-                tab.View.Children.RemoveAt(i);
-        }
-        Grid.SetColumn(survivorFrame, 0);
-        Grid.SetRow(survivorFrame, 0);
-        tab.View.ColumnDefinitions.Clear();
-        tab.View.RowDefinitions.Clear();
-        tab.First = tab.FocusedPane = survivor;
-        tab.Second = null;
+        if (tab.FocusedPane == pane)
+            tab.FocusedPane = tab.Frames.First(item => survivor == item.Value || IsInside(item.Value, survivor)).Key;
+        pane.CloseSession();
         UpdatePaneHeaders(tab);
         if (active == tab)
+            FocusPane(tab, tab.FocusedPane);
+
+        static bool IsInside(Control child, Control ancestor)
         {
-            ToolTip.SetTip(splitButton, "Split terminal");
-            activePane = survivor;
-            UpdateTitle();
-            survivor.FocusInput();
+            for (var parent = child.Parent; parent is not null; parent = parent.Parent)
+                if (parent == ancestor)
+                    return true;
+            return false;
         }
     }
 
     private void ShowSplitMenu()
     {
-        if (active?.Second is not null)
-        {
-            Split();
+        if (active is null)
             return;
-        }
         var menu = new ContextMenu();
         menu.Items.Add(MenuAction("Split side by side", () => OpenSplit(Orientation.Horizontal)));
         menu.Items.Add(MenuAction("Split top and bottom", () => OpenSplit(Orientation.Vertical)));
+        menu.Items.Add(MenuAction("Split with chosen shell or folder…", async () => await ConfigureAsync(false, true)));
+        if (active.Frames.Count > 1)
+        {
+            menu.Items.Add(MenuAction("Toggle pane zoom", TogglePaneZoom));
+            menu.Items.Add(MenuAction("Close active split", () =>
+            {
+                if (active is { Frames.Count: > 1 } tab && activePane is { ReadOnly: false } pane)
+                    CloseSplitPane(tab, pane);
+            }, activePane?.ReadOnly == false));
+        }
         menu.Open(splitButton);
     }
 
-    private void OpenSplit(Orientation orientation)
+    private async void OpenSplit(Orientation orientation)
     {
-        if (active is not { Second: null } tab)
+        if (active is not { } tab || activePane is not { } pane)
             return;
-        var pane = MakePane(tab.Profile, tab.Directory);
-        tab.Second = pane;
-        ToolTip.SetTip(splitButton, "Close split");
+        string directory = await pane.GetWorkingDirectoryAsync();
+        if (active == tab && activePane == pane && tab.Frames.ContainsKey(pane))
+            AddSplit(tab, pane, orientation, pane.Profile, directory);
+    }
+
+    private void AddSplit(SessionTab tab, TerminalPane target, Orientation orientation, ShellProfile profile, string directory)
+    {
+        RestorePaneZoom(tab);
+        var targetFrame = tab.Frames[target];
+        var parent = (Grid)targetFrame.Parent!;
+        var pane = MakePane(profile, directory);
         var frame = FramePane(tab, pane);
+        var branch = CreateSplit(orientation, .5);
+        ReplaceVisual(parent, targetFrame, branch);
+        AttachSplit(branch, targetFrame, frame);
+        UpdatePaneHeaders(tab);
+        FocusPane(tab, pane);
+    }
+
+    private static SplitGrid CreateSplit(Orientation orientation, double ratio)
+    {
+        var branch = new SplitGrid(orientation);
         var splitter = new GridSplitter { ResizeBehavior = GridResizeBehavior.PreviousAndNext,
             Background = Brushes.Transparent, MinWidth = 5, MinHeight = 5 };
         var divider = new Border { IsHitTestVisible = false };
         divider[!Border.BackgroundProperty] = GingaTheme.Color("Border");
         splitter.Template = new Avalonia.Controls.Templates.FuncControlTemplate<GridSplitter>((_, _) =>
             new Border { Background = Brushes.Transparent, Child = divider });
+        var first = new GridLength(ratio, GridUnitType.Star);
+        var second = new GridLength(1 - ratio, GridUnitType.Star);
         if (orientation == Orientation.Horizontal)
         {
-            tab.View.ColumnDefinitions = new ColumnDefinitions("*,5,*");
-            foreach (int index in new[] { 0, 2 })
-                tab.View.ColumnDefinitions[index].MinWidth = 45;
+            branch.ColumnDefinitions = [
+                new ColumnDefinition(first) { MinWidth = 45 }, new ColumnDefinition(new GridLength(5)),
+                new ColumnDefinition(second) { MinWidth = 45 }];
             splitter.ResizeDirection = GridResizeDirection.Columns;
             Grid.SetColumn(splitter, 1);
             divider.Width = 1;
             divider.HorizontalAlignment = HorizontalAlignment.Center;
-            Grid.SetColumn(frame, 2);
         }
         else
         {
-            tab.View.RowDefinitions = new RowDefinitions("*,5,*");
-            foreach (int index in new[] { 0, 2 })
-                tab.View.RowDefinitions[index].MinHeight = 42;
+            branch.RowDefinitions = [
+                new RowDefinition(first) { MinHeight = 42 }, new RowDefinition(new GridLength(5)),
+                new RowDefinition(second) { MinHeight = 42 }];
             splitter.ResizeDirection = GridResizeDirection.Rows;
             Grid.SetRow(splitter, 1);
             divider.Height = 1;
             divider.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetRow(frame, 2);
         }
-        tab.View.Children.Add(splitter);
-        tab.View.Children.Add(frame);
-        UpdatePaneHeaders(tab);
+        branch.Children.Add(splitter);
+        return branch;
+    }
+
+    private static void AttachSplit(SplitGrid branch, Control first, Control second)
+    {
+        Grid.SetRow(first, 0);
+        Grid.SetColumn(first, 0);
+        Grid.SetRow(second, branch.Direction == Orientation.Vertical ? 2 : 0);
+        Grid.SetColumn(second, branch.Direction == Orientation.Horizontal ? 2 : 0);
+        branch.Children.Insert(0, first);
+        branch.Children.Add(second);
+    }
+
+    private static void RestorePaneZoom(SessionTab tab)
+    {
+        if (tab.ZoomedFrame is not { } frame || tab.ZoomParent is not { } parent)
+            return;
+        tab.View.Children.Remove(frame);
+        // The placeholder keeps the original splitter position while the pane is enlarged.
+        var placeholder = parent.Children.OfType<PanelZoomPlaceholder>().Single();
+        ReplaceVisual(parent, placeholder, frame);
+        tab.Root.IsVisible = true;
+        tab.ZoomedFrame = null;
+        tab.ZoomParent = null;
+    }
+
+    private sealed class PanelZoomPlaceholder : Border;
+
+    private void TogglePaneZoom()
+    {
+        if (active is not { Frames.Count: > 1 } tab || activePane is not { } pane)
+            return;
+        if (tab.ZoomedFrame is not null)
+            RestorePaneZoom(tab);
+        else
+        {
+            var frame = tab.Frames[pane];
+            var parent = (Grid)frame.Parent!;
+            ReplaceVisual(parent, frame, new PanelZoomPlaceholder());
+            tab.Root.IsVisible = false;
+            Grid.SetRow(frame, 0);
+            Grid.SetColumn(frame, 0);
+            tab.View.Children.Add(frame);
+            tab.ZoomedFrame = frame;
+            tab.ZoomParent = parent;
+        }
+        FocusPane(tab, pane);
+    }
+
+    private void FocusPane(SessionTab tab, TerminalPane pane)
+    {
+        if (tab.ZoomedFrame is { } frame && frame != tab.Frames[pane])
+            RestorePaneZoom(tab);
         activePane = tab.FocusedPane = pane;
         UpdateTitle();
         pane.FocusInput();
@@ -654,11 +831,39 @@ internal sealed class TerminalWindow : Window
 
     private void FocusOtherPane()
     {
-        if (active is not { Second: { } second } tab)
+        if (active is not { Frames.Count: > 1 } tab)
             return;
-        activePane = tab.FocusedPane = activePane == second ? tab.First : second;
-        UpdateTitle();
-        activePane.FocusInput();
+        var panes = tab.Frames.Keys.ToArray();
+        FocusPane(tab, panes[(Array.IndexOf(panes, tab.FocusedPane) + 1) % panes.Length]);
+    }
+
+    private void FocusPaneDirection(int dx, int dy)
+    {
+        if (active is not { Frames.Count: > 1 } tab || tab.ZoomedFrame is not null)
+            return;
+
+        Point? Center(Border frame) => frame.TranslatePoint(new Point(frame.Bounds.Width / 2, frame.Bounds.Height / 2), tab.View);
+
+        if (Center(tab.Frames[tab.FocusedPane]) is not { } origin)
+            return;
+        TerminalPane? closest = null;
+        double bestScore = double.PositiveInfinity;
+        foreach (var (pane, frame) in tab.Frames)
+        {
+            if (Center(frame) is not { } center)
+                continue;
+            var delta = center - origin;
+            double forward = delta.X * dx + delta.Y * dy;
+            double sideways = Math.Abs(delta.X * dy - delta.Y * dx);
+            double score = forward + 3 * sideways;
+            if (forward > 1 && score < bestScore)
+            {
+                closest = pane;
+                bestScore = score;
+            }
+        }
+        if (closest is not null)
+            FocusPane(tab, closest);
     }
 
     private void ShowSearch()
@@ -673,10 +878,62 @@ internal sealed class TerminalWindow : Window
         activePane?.FocusInput();
     }
 
+    private (TerminalPane Pane, int Row, int Start, int End)? searchMatch;
+
+    private void ResetSearch()
+    {
+        searchMatch = null;
+        searchStatus.Text = "";
+    }
+
     private void Search(bool forward)
     {
-        bool found = activePane?.Find(query.Text ?? "", forward) == true;
-        searchStatus.Text = string.IsNullOrEmpty(query.Text) || found ? "" : "No matches";
+        if (active is not { } tab || activePane is not { } selected || string.IsNullOrEmpty(query.Text))
+        {
+            ResetSearch();
+            return;
+        }
+
+        string pattern = query.Text;
+        var comparison = matchCase.IsChecked == true ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        try
+        {
+            var options = System.Text.RegularExpressions.RegexOptions.CultureInvariant;
+            if (matchCase.IsChecked != true)
+                options |= System.Text.RegularExpressions.RegexOptions.IgnoreCase;
+            var expression = regexSearch.IsChecked == true
+                ? new System.Text.RegularExpressions.Regex(pattern, options | System.Text.RegularExpressions.RegexOptions.NonBacktracking,
+                    TimeSpan.FromMilliseconds(100))
+                : null;
+            IEnumerable<TerminalPane> panes = tabSearch.IsChecked == true ? tab.Frames.Keys : [selected];
+            var hits = panes.SelectMany(pane => pane.FindMatches(pattern, comparison, expression)
+                .Select(hit => (Pane: pane, hit.Row, hit.Start, hit.End))).ToList();
+            if (hits.Count == 0)
+            {
+                searchStatus.Text = "No matches";
+                searchMatch = null;
+                return;
+            }
+            int previous = searchMatch is { } prior ? hits.IndexOf(prior) : -1;
+            int index = previous < 0 ? (forward ? 0 : hits.Count - 1)
+                : (previous + (forward ? 1 : hits.Count - 1)) % hits.Count;
+            var hit = hits[index];
+            if (tab.ZoomedFrame is { } frame && frame != tab.Frames[hit.Pane])
+                RestorePaneZoom(tab);
+            activePane = tab.FocusedPane = hit.Pane;
+            hit.Pane.SelectSearchMatch((hit.Row, hit.Start, hit.End));
+            searchMatch = hit;
+            searchStatus.Text = $"{index + 1} / {hits.Count}";
+            UpdateTitle();
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException)
+        {
+            searchStatus.Text = "Unsupported or invalid regular expression";
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            searchStatus.Text = "Search timed out";
+        }
     }
 
     private bool TryApplyShortcuts(Dictionary<string, string>? overrides, out string error)
@@ -801,12 +1058,15 @@ internal sealed class TerminalWindow : Window
         }
     }
 
-    private async Task ConfigureAsync(bool defaults)
+    private async Task ConfigureAsync(bool defaults, bool split = false)
     {
-        var profile = new ComboBox { ItemsSource = profiles.Select(item => item.Name).ToArray(), SelectedItem = settings.Profile };
+        var splitTab = split ? active : null;
+        var splitPane = split ? activePane : null;
+        var orientation = new ComboBox { ItemsSource = new[] { "Side by side", "Top and bottom" }, SelectedIndex = 0 };
+        var profile = new ComboBox { ItemsSource = profiles.Select(item => item.Name).ToArray(), SelectedItem = splitPane?.ShellName ?? settings.Profile };
         if (profile.SelectedIndex < 0)
             profile.SelectedIndex = 0;
-        var directory = new TextBox { Text = DefaultDirectory };
+        var directory = new TextBox { Text = splitPane is null ? DefaultDirectory : await splitPane.GetWorkingDirectoryAsync() };
         var font = new TextBox { Text = settings.FontFamily };
         var size = new NumericUpDown { Minimum = 9, Maximum = 32, Value = settings.FontSize };
         var theme = new ComboBox { ItemsSource = GingaTheme.Themes.Select(item => item.Name).ToArray(),
@@ -820,6 +1080,8 @@ internal sealed class TerminalWindow : Window
         fields.Children.Add(profile);
         fields.Children.Add(new TextBlock { Text = "Starting folder" });
         fields.Children.Add(directory);
+        if (split)
+            fields.Children.Add(orientation);
         if (defaults)
         {
             fields.Children.Add(new TextBlock { Text = "Font family and size" });
@@ -846,7 +1108,7 @@ internal sealed class TerminalWindow : Window
             LoadShellFields();
         }
 
-        var dialog = new Window { Title = defaults ? "Ginga Settings" : "New terminal tab",
+        var dialog = new Window { Title = defaults ? "Ginga Settings" : split ? "New split" : "New terminal tab",
             Width = 435, SizeToContent = SizeToContent.Height, CanResize = false,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, MaxHeight = 620,
             Content = new ScrollViewer { Content = fields } };
@@ -904,8 +1166,11 @@ internal sealed class TerminalWindow : Window
                     foreach (var pane in tab.Frames.Keys)
                         pane.ApplyTheme(updatedTheme);
             }
-            else
+            else if (!split)
                 AddTab(selected, directory.Text!);
+            else if (active == splitTab && splitTab is not null && splitPane is not null && splitTab.Frames.ContainsKey(splitPane))
+                AddSplit(splitTab, splitPane, orientation.SelectedIndex == 0 ? Orientation.Horizontal : Orientation.Vertical,
+                    selected, directory.Text!);
             dialog.Close();
         }));
         await dialog.ShowDialog(this);
@@ -967,8 +1232,8 @@ internal sealed class TerminalWindow : Window
             SetWindowOpacity(applied.Opacity ?? 100);
             foreach (var tab in tabs)
             {
-                tab.First.ApplyInteraction(applied);
-                tab.Second?.ApplyInteraction(applied);
+                foreach (var pane in tab.Frames.Keys)
+                    pane.ApplyInteraction(applied);
             }
             dialog.Close();
         }));

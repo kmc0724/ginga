@@ -55,6 +55,23 @@ internal sealed class TerminalPane : UserControl
     private readonly string directory;
     public string? ShellTitle => screen.ReportedTitle;
     public string ShellName => profile.Name;
+    public ShellProfile Profile => profile;
+    private bool readOnly;
+    public bool ReadOnly
+    {
+        get => readOnly;
+        set
+        {
+            if (readOnly == value)
+                return;
+            readOnly = value;
+            if (value)
+                TakeJamo();
+        }
+    }
+    public bool HasCommandIntegration => screen.CommandIntegration;
+    public bool NotifyOnCompletion { get; set; }
+    public event Action<int?>? CommandCompleted;
     public string SessionStatus => shellFinished ? (shellFailed ? "Shell error" : "Exited")
         : shell is not null ? "Local session" : "Starting";
     public string GridSize => $"{screen.Columns} × {screen.Rows}";
@@ -92,6 +109,13 @@ internal sealed class TerminalPane : UserControl
     public TerminalPane(ShellProfile profile, string directory, TerminalSettings settings)
     {
         this.profile = profile;
+        screen.CommandFinished += status =>
+        {
+            if (!NotifyOnCompletion)
+                return;
+            NotifyOnCompletion = false;
+            CommandCompleted?.Invoke(status);
+        };
         this.directory = directory;
         cmdFileCompletion = profile.Name == "Command Prompt" && CmdFileCompletionEnabled(profile.Arguments);
         interaction = settings.InteractionDefaults;
@@ -186,7 +210,7 @@ internal sealed class TerminalPane : UserControl
         };
         PointerWheelChanged += (_, input) =>
         {
-            if (screen.MouseMode != 0 && !input.KeyModifiers.HasFlag(KeyModifiers.Shift)
+            if (ApplicationTracksMouse && !input.KeyModifiers.HasFlag(KeyModifiers.Shift)
                 && input.Delta.Y != 0 && ReportMouse(input, input.Delta.Y > 0 ? 64 : 65))
             {
                 input.Handled = true;
@@ -219,6 +243,41 @@ internal sealed class TerminalPane : UserControl
             (selectionAnchor, selectionCaret) = hit;
         RenderScreen();
         return match is not null;
+    }
+
+    public List<(int Row, int Start, int End)> FindMatches(string query, StringComparison comparison,
+        System.Text.RegularExpressions.Regex? expression) => screen.FindMatches(query, comparison, expression);
+
+    public void SelectSearchMatch((int Row, int Start, int End) hit)
+    {
+        ClearSelection();
+        (selectionAnchor, selectionCaret) = screen.RevealMatch(hit);
+        RenderScreen();
+    }
+
+    public string? SelectedOutputLine()
+    {
+        if (!HasSelection)
+            return null;
+        int start = Math.Min(selectionAnchor, selectionCaret);
+        int column = (start % screen.Columns + screen.Columns) % screen.Columns;
+        int first = start - column;
+        return screen.GetLogicalLine(first);
+    }
+
+    public void JumpToCommand(bool forward)
+    {
+        if (screen.JumpToCommand(forward) is not { } hit)
+            return;
+        ClearSelection();
+        (selectionAnchor, selectionCaret) = hit;
+        RenderScreen();
+    }
+
+    public async Task CopyLastCommandOutputAsync()
+    {
+        if (screen.LastCommandOutput() is { } output && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+            await clipboard.SetTextAsync(output);
     }
 
     public void FocusInput()
@@ -363,7 +422,7 @@ internal sealed class TerminalPane : UserControl
     private async void BeginSelection(object? sender, PointerPressedEventArgs input)
     {
         var point = input.GetCurrentPoint(display);
-        if (screen.MouseMode != 0 && !input.KeyModifiers.HasFlag(KeyModifiers.Shift))
+        if (ApplicationTracksMouse && !input.KeyModifiers.HasFlag(KeyModifiers.Shift))
         {
             int? button = point.Properties.PointerUpdateKind switch
             {
@@ -531,7 +590,8 @@ internal sealed class TerminalPane : UserControl
             bytes = [27, (byte)'[', (byte)'M', (byte)(code + 32), (byte)(column + 32), (byte)(row + 32)];
         }
 
-        lastWrite = WriteInputAsync(lastWrite, connection, bytes);
+        if (!ReadOnly)
+            lastWrite = WriteInputAsync(lastWrite, connection, bytes);
         return true;
     }
 
@@ -713,6 +773,8 @@ internal sealed class TerminalPane : UserControl
 
     private bool CommitInput(string text)
     {
+        if (ReadOnly)
+            return true;
         // macOS sometimes commits individual compatibility jamo before its IME starts composing.
         if (OperatingSystem.IsMacOS() && text.Length == 1 && HangulComposition.IsJamo(text[0]))
         {
@@ -1215,7 +1277,7 @@ internal sealed class TerminalPane : UserControl
     }
 
     public bool HasOutputSelection => HasSelection;
-    public bool ApplicationTracksMouse => screen.MouseMode != 0;
+    public bool ApplicationTracksMouse => !ReadOnly && screen.MouseMode != 0;
     public Task CopyOutputAsync() => HandleClipboardAsync(Key.C);
     public Task PasteInputAsync() => HandleClipboardAsync(Key.V);
 
@@ -1278,6 +1340,8 @@ internal sealed class TerminalPane : UserControl
 
     private bool Send(string text)
     {
+        if (ReadOnly)
+            return true;
         if (closed || shellFinished || shell is not { } connection)
             return false;
 

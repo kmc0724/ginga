@@ -21,6 +21,19 @@ internal sealed class TerminalScreen
     private readonly Stack<TerminalStyle> savedStyles = new();
     private string? activeLink;
     private (int Row, int Column)? promptEnd;
+    private sealed class CommandMark(int row, int column)
+    {
+        public int Row = row;
+        public int Column = column;
+    }
+
+    private readonly List<CommandMark> commandPrompts = [];
+    private CommandMark? navigationMark;
+    private CommandMark? outputStart;
+    private CommandMark? outputEnd;
+    private bool commandRunning;
+    public bool CommandIntegration { get; private set; }
+    public event Action<int?>? CommandFinished;
     public bool ReflowOnResize { get; set; } = true;
     public string? WordDelimiters { get; set; }
     private static readonly Regex UrlPattern = new(@"https?://[^\s<>""']+", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking);
@@ -120,6 +133,9 @@ internal sealed class TerminalScreen
         if (columns == Columns)
             Array.Copy(wrapped, firstRow, newWrap, 0, rowsToCopy);
         wrapped = newWrap;
+        if (primary is null)
+            MoveCommandMarks(mark => (mark.Row - firstRow, Math.Min(mark.Column, columns)), -historyCount,
+            rows);
         row -= firstRow;
         if (wrapPending && columns > Columns)
             column++;
@@ -141,16 +157,20 @@ internal sealed class TerminalScreen
         int cursorRow = historyCount + row;
         int savedCursorRow = historyCount + savedRow;
         bool selection = start != end;
-        var original = new (int Row, int Column)[]
-        {
+        var marks = CommandMarks().ToArray();
+        (int Row, int Column)[] original =
+        [
             (cursorRow, column + (wrapPending ? 1 : 0)),
             (visibleTop, 0),
             (visibleTop + start / oldColumns, start % oldColumns),
             (visibleTop + end / oldColumns, end % oldColumns),
-            (savedCursorRow, savedColumn)
-        };
+            (savedCursorRow, savedColumn),
+            .. marks.Select(mark => (historyCount + mark.Row, mark.Column))
+        ];
         var mapped = new (int Row, int Column)[original.Length];
         var done = new bool[original.Length];
+        var anchors = original.Select((point, index) => (point, index)).ToLookup(item => item.point, item => item.index);
+        var widths = original.GroupBy(point => point.Row).ToDictionary(group => group.Key, group => group.Max(point => point.Column));
         var output = new List<(Cell[] Cells, bool Wrapped)>();
         Cell[] line = new Cell[columns];
         int x = 0;
@@ -172,8 +192,8 @@ internal sealed class TerminalScreen
 
         void Map(int sourceRow, int sourceColumn)
         {
-            for (int i = 0; i < original.Length; i++)
-                if (!done[i] && original[i] == (sourceRow, sourceColumn))
+            foreach (int i in anchors[(sourceRow, sourceColumn)])
+                if (!done[i])
                 {
                     mapped[i] = (output.Count, x);
                     done[i] = true;
@@ -189,7 +209,7 @@ internal sealed class TerminalScreen
             Cell Read(int col) => y < historyCount ? history[historyIndex][col] : cells[liveRow, col];
             while (length > 0 && Read(length - 1) == default)
                 length--;
-            int anchorWidth = original.Where(point => point.Row == y).Select(point => point.Column).DefaultIfEmpty().Max();
+            int anchorWidth = widths.GetValueOrDefault(y);
 
             for (int col = 0; col < length; col++)
             {
@@ -254,6 +274,14 @@ internal sealed class TerminalScreen
         if (scrollOffset > 0)
             scrollOffset = Math.Clamp(liveStart - mapped[1].Row, 0, historyCount);
 
+        for (int i = 0; i < marks.Length; i++)
+        {
+            var point = mapped[i + 5];
+            marks[i].Row = done[i + 5] ? point.Row - liveStart : int.MinValue;
+            marks[i].Column = point.Column;
+        }
+        MoveCommandMarks(mark => (mark.Row, mark.Column), -historyCount, rows);
+
         int viewport = liveStart - scrollOffset;
         int Visible(int i) => Math.Clamp((mapped[i].Row - viewport) * columns + mapped[i].Column, 0, rows * columns);
         return selection ? (Visible(2), Visible(3)) : (0, 0);
@@ -293,6 +321,7 @@ internal sealed class TerminalScreen
 
     public bool Scroll(int rows)
     {
+        navigationMark = null;
         int nextOffset = Math.Clamp(scrollOffset + rows, 0, primary is null ? historyCount : 0);
         if (nextOffset == scrollOffset)
             return false;
@@ -390,6 +419,17 @@ internal sealed class TerminalScreen
         return text.ToString();
     }
 
+    public string GetLogicalLine(int point)
+    {
+        int start = point / Columns;
+        int end = start;
+        while (start > scrollOffset - AvailableHistory && IsWrapped(start - 1))
+            start--;
+        while (end + 1 < Rows + scrollOffset && IsWrapped(end))
+            end++;
+        return GetSelectedText(start * Columns, (end + 1) * Columns);
+    }
+
     public (int Start, int End) GetWordBounds(int position)
     {
         int remainder = (position % Columns + Columns) % Columns;
@@ -480,40 +520,77 @@ internal sealed class TerminalScreen
 
     public (int Start, int End)? Find(string query, bool forward, ref int matchIndex)
     {
-        var hits = new List<(int Row, int Start, int End)>();
-        for (int y = primary is null ? -historyCount : 0; y < Rows; y++)
-        {
-            Cell[]? past = y < 0 ? history[(historyStart + historyCount + y) % HistoryLimit] : null;
-            int width = past is null ? Columns : Math.Min(Columns, past.Length);
-            var text = new StringBuilder();
-            var columns = new List<int>();
-            for (int x = 0; x < width; x++)
-            {
-                Cell cell = past is null ? cells[y, x] : past[x];
-                if (cell.Continuation)
-                    continue;
-                string glyph = cell.Text ?? " ";
-                text.Append(glyph);
-                for (int i = 0; i < glyph.Length; i++)
-                    columns.Add(x);
-            }
-            string line = text.ToString().TrimEnd();
-            for (int index = line.IndexOf(query, StringComparison.OrdinalIgnoreCase); index >= 0;
-                index = line.IndexOf(query, index + query.Length, StringComparison.OrdinalIgnoreCase))
-            {
-                int end = columns[index + query.Length - 1] + 1;
-                while (end < width && (past is null ? cells[y, end] : past[end]).Continuation)
-                    end++;
-                hits.Add((y, columns[index], end));
-            }
-        }
-
+        var hits = FindMatches(query, StringComparison.OrdinalIgnoreCase, null);
         if (hits.Count == 0)
             return null;
 
         matchIndex = matchIndex < 0 ? (forward ? hits.Count - 1 : 0) : matchIndex % hits.Count;
         matchIndex = (matchIndex + (forward ? 1 : hits.Count - 1)) % hits.Count;
         var hit = hits[matchIndex];
+        return RevealMatch(hit);
+    }
+
+    public List<(int Row, int Start, int End)> FindMatches(string query, StringComparison comparison, Regex? expression)
+    {
+        if (query.Length == 0)
+            return [];
+        var hits = new List<(int Row, int Start, int End)>();
+        var text = new StringBuilder();
+        var positions = new List<(int Row, int Column, int End)>();
+        for (int y = primary is null ? -historyCount : 0; y < Rows; y++)
+        {
+            Cell[]? past = y < 0 ? history[(historyStart + historyCount + y) % HistoryLimit] : null;
+            int width = past is null ? Columns : Math.Min(Columns, past.Length);
+            Cell At(int x) => past is null ? cells[y, x] : past[x];
+            while (width > 0 && At(width - 1).Text is null && !At(width - 1).Continuation)
+                width--;
+
+            for (int x = 0; x < width; x++)
+            {
+                Cell cell = At(x);
+                if (cell.Continuation)
+                    continue;
+                string glyph = cell.Text ?? " ";
+                int end = x + 1;
+                while (end < width && At(end).Continuation)
+                    end++;
+                text.Append(glyph);
+                for (int i = 0; i < glyph.Length; i++)
+                    positions.Add((y, x, end));
+            }
+            if (y + 1 < Rows && IsWrapped(y + scrollOffset))
+                continue;
+
+            string line = text.ToString().TrimEnd();
+            foreach (var (index, length) in Matches(line))
+            {
+                var first = positions[index];
+                var last = positions[index + length - 1];
+                hits.Add((first.Row, first.Column, (last.Row - first.Row) * Columns + last.End));
+            }
+            text.Clear();
+            positions.Clear();
+        }
+        return hits;
+
+        IEnumerable<(int Index, int Length)> Matches(string line)
+        {
+            if (expression is not null)
+            {
+                foreach (Match match in expression.Matches(line))
+                    if (match.Length > 0)
+                        yield return (match.Index, match.Length);
+                yield break;
+            }
+
+            for (int index = line.IndexOf(query, comparison); index >= 0;
+                index = line.IndexOf(query, index + query.Length, comparison))
+                yield return (index, query.Length);
+        }
+    }
+
+    public (int Start, int End) RevealMatch((int Row, int Start, int End) hit)
+    {
         scrollOffset = Math.Clamp(-hit.Row, 0, historyCount);
         int rowStart = (hit.Row + scrollOffset) * Columns;
         return (rowStart + hit.Start, rowStart + hit.End);
@@ -726,8 +803,8 @@ internal sealed class TerminalScreen
             if (!path.Any(char.IsControl) && Path.IsPathFullyQualified(path))
                 ReportedDirectory = path;
         }
-        else if (report == "133;B")
-            promptEnd = (row, column);
+        else if (report.StartsWith("133;", StringComparison.Ordinal) && primary is null)
+            ApplyCommandMark(report[4..]);
         else if (report.StartsWith("8;", StringComparison.Ordinal) && report.IndexOf(';', 2) is int separator && separator >= 0)
         {
             string url = report[(separator + 1)..];
@@ -757,6 +834,90 @@ internal sealed class TerminalScreen
             DefaultForeground = null;
         else if (report is "111" or "111;")
             DefaultBackground = null;
+    }
+
+    private void ApplyCommandMark(string report)
+    {
+        switch (report)
+        {
+            case "A":
+                CommandIntegration = true;
+                if (commandPrompts.LastOrDefault()?.Row != row)
+                    commandPrompts.Add(new(row, column));
+                if (commandPrompts.Count > HistoryLimit)
+                    commandPrompts.RemoveAt(0);
+                break;
+            case "B":
+                promptEnd = (row, column);
+                break;
+            case "C":
+                CommandIntegration = true;
+                outputStart = new(row, column);
+                outputEnd = null;
+                commandRunning = true;
+                break;
+            default:
+                if ((report is "D" || report.StartsWith("D;", StringComparison.Ordinal)) && commandRunning)
+                {
+                    outputEnd = new(row, column);
+                    commandRunning = false;
+                    int? status = report.Length > 2 && int.TryParse(report.AsSpan(2), out int code) ? code : null;
+                    CommandFinished?.Invoke(status);
+                }
+                break;
+        }
+    }
+
+    private IEnumerable<CommandMark> CommandMarks()
+    {
+        foreach (var mark in commandPrompts)
+            yield return mark;
+        if (outputStart is not null)
+            yield return outputStart;
+        if (outputEnd is not null)
+            yield return outputEnd;
+    }
+
+    private void MoveCommandMarks(Func<CommandMark, (int Row, int Column)> move, int top, int bottom)
+    {
+        foreach (var mark in CommandMarks())
+            (mark.Row, mark.Column) = move(mark);
+        commandPrompts.RemoveAll(mark => mark.Row < top || mark.Row >= bottom);
+        if (outputStart is { } first && (first.Row < top || first.Row >= bottom))
+            outputStart = null;
+        if (outputEnd is { } last && (last.Row < top || last.Row >= bottom))
+            outputEnd = null;
+    }
+
+    public (int Start, int End)? JumpToCommand(bool forward)
+    {
+        if (primary is not null || commandPrompts.Count == 0)
+            return null;
+        int index = navigationMark is null ? -1 : commandPrompts.IndexOf(navigationMark);
+        if (index < 0)
+        {
+            int rowInView = scrollOffset == 0 ? row : -scrollOffset;
+            index = forward ? commandPrompts.FindIndex(mark => mark.Row > rowInView)
+                : commandPrompts.FindLastIndex(mark => mark.Row < rowInView);
+        }
+        else
+            index += forward ? 1 : -1;
+        if (index < 0 || index >= commandPrompts.Count)
+            return null;
+        navigationMark = commandPrompts[index];
+        int target = navigationMark.Row;
+        scrollOffset = Math.Clamp(-target, 0, historyCount);
+        int start = (target + scrollOffset) * Columns;
+        return (start, start + Columns);
+    }
+
+    public string? LastCommandOutput()
+    {
+        if (primary is not null || outputStart is not { } first || outputEnd is not { } last)
+            return null;
+        int start = (first.Row + scrollOffset) * Columns + first.Column;
+        int end = (last.Row + scrollOffset) * Columns + last.Column;
+        return start <= end ? GetSelectedText(start, end).TrimEnd('\r', '\n') : null;
     }
 
     private static int? ParseOscColor(string color)
@@ -798,6 +959,19 @@ internal sealed class TerminalScreen
         {
             int target = prompt.Row - Math.Sign(delta) * count;
             promptEnd = target >= start && target <= end ? (target, prompt.Column) : null;
+        }
+        if (primary is null && (commandPrompts.Count > 0 || outputStart is not null))
+        {
+            int projectedHistory = keepHistory && delta > 0 ? Math.Min(HistoryLimit, historyCount + count) : historyCount;
+            MoveCommandMarks(mark =>
+            {
+                if (keepHistory && delta > 0 && mark.Row < start)
+                    return (mark.Row - count, mark.Column);
+                if (mark.Row < start || mark.Row > end)
+                    return (mark.Row, mark.Column);
+                int target = mark.Row - Math.Sign(delta) * count;
+                return (target > end || (!keepHistory && target < start) ? int.MinValue : target, mark.Column);
+            }, -projectedHistory, Rows);
         }
         int moved = (end - start + 1 - count) * Columns;
         if (delta > 0)
@@ -992,6 +1166,8 @@ internal sealed class TerminalScreen
                 Array.Clear(history);
                 Array.Clear(historyWrapped);
                 historyStart = historyCount = scrollOffset = 0;
+                if (primary is null)
+                    MoveCommandMarks(mark => (mark.Row, mark.Column), 0, Rows);
                 break;
             case 'J' when first <= 2:
                 int position = row * Columns + column;

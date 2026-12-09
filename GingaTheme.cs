@@ -44,13 +44,5 @@ internal sealed record GingaTheme(string Name, string Background, string Surface
         {
             Setters = { new Setter(Border.BackgroundProperty, Color("Background")), new Setter(Border.BorderBrushProperty, Color("Accent")) }
         });
-        Add(new Style(x => x.OfType<Border>().Class("ginga-pane"))
-        {
-            Setters = { new Setter(Border.BorderBrushProperty, Color("Border")) }
-        });
-        Add(new Style(x => x.OfType<Border>().Class("ginga-pane").Class("active"))
-        {
-            Setters = { new Setter(Border.BorderBrushProperty, Color("Accent")) }
-        });
     }
 }
