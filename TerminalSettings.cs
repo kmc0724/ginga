@@ -44,7 +44,7 @@ internal sealed record TerminalInteraction(bool CopyOnSelect = false, bool RichC
 
 internal sealed record TerminalSettings(string FontFamily, int FontSize, bool Light, string? Profile, string? Directory,
     Dictionary<string, ShellOverrides>? Shells = null, Dictionary<string, string>? Shortcuts = null,
-    TerminalInteraction? Interaction = null)
+    TerminalInteraction? Interaction = null, string? Theme = null)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public TerminalInteraction InteractionDefaults => (Interaction ?? new()).ApplyWindowsDefaults();

@@ -3,6 +3,9 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Interactivity;
+using Avalonia.Controls.Chrome;
+using Avalonia.Controls.Primitives;
+using Avalonia.Media;
 
 namespace Ginga;
 
@@ -16,6 +19,7 @@ internal sealed class TerminalWindow : Window
         public string Directory { get; } = directory;
         public string Name { get; set; } = name;
         public TerminalPane? Second { get; set; }
+        public Dictionary<TerminalPane, Border> Frames { get; } = [];
         public TerminalPane FocusedPane { get; set; } = first;
     }
 
@@ -28,6 +32,10 @@ internal sealed class TerminalWindow : Window
     private readonly TextBox query = new() { PlaceholderText = "Find in output", Width = 200 };
     private readonly TextBlock searchStatus = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly Button splitButton;
+    private readonly TextBlock sessionStatus = StatusText();
+    private readonly TextBlock sessionShell = StatusText();
+    private readonly TextBlock sessionEncoding = StatusText();
+    private readonly TextBlock sessionGrid = StatusText();
     private sealed record WindowCommand(string Id, string Label, string DefaultShortcut, Action Run);
     private readonly WindowCommand[] commands;
     private Dictionary<KeyGesture, WindowCommand> shortcuts = [];
@@ -39,8 +47,15 @@ internal sealed class TerminalWindow : Window
     public TerminalWindow()
     {
         Title = "Ginga";
-        Width = 740;
-        Height = 540;
+        Width = 980;
+        Height = 650;
+        ExtendClientAreaToDecorationsHint = true;
+        ExtendClientAreaTitleBarHeightHint = 42;
+        if (OperatingSystem.IsWindows())
+            WindowDecorations = WindowDecorations.BorderOnly;
+        GingaTheme.Resolve(settings.Theme).Apply(this);
+        GingaTheme.InstallStyles(this);
+        this[!BackgroundProperty] = GingaTheme.Color("Background");
         MinWidth = 340;
         MinHeight = 190;
         var interaction = settings.InteractionDefaults;
@@ -75,28 +90,61 @@ internal sealed class TerminalWindow : Window
         ];
         TryApplyShortcuts(null, out _);
         TryApplyShortcuts(settings.Shortcuts, out _);
-        var chrome = new DockPanel { Margin = new Thickness(8, 5) };
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-        var add = Button("+", "New tab", AddDefaultTab);
+        var chrome = new DockPanel { Height = 42, LastChildFill = true,
+            Margin = OperatingSystem.IsMacOS() ? new Thickness(72, 0, 0, 0) : default };
+        WindowDecorationProperties.SetElementRole(chrome, WindowDecorationsElementRole.TitleBar);
+        var brand = new TextBlock { Text = "◉  Ginga", FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(12, 0, 12, 0) };
+        brand[!TextBlock.ForegroundProperty] = GingaTheme.Color("Text");
+        SizeChanged += (_, args) => brand.Text = args.NewSize.Width < 490 ? "◉" : "◉  Ginga";
+        DockPanel.SetDock(brand, Dock.Left);
+        chrome.Children.Add(brand);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Margin = new Thickness(3, 0) };
+        WindowDecorationProperties.SetElementRole(actions, WindowDecorationsElementRole.User);
+        var add = IconButton("+", "New terminal", AddDefaultTab);
+        var more = IconButton("⌄", "Choose shell and starting folder", () => { });
+        var newMenu = new ContextMenu();
+        newMenu.Items.Add(MenuAction("New terminal…", async () => await ConfigureAsync(false)));
+        newMenu.Items.Add(MenuAction("New tab in current folder", async () => await AddTabHereAsync()));
+        more.Click += (_, _) => newMenu.Open(more);
         add.ContextMenu = new ContextMenu();
         add.ContextMenu.Items.Add(MenuAction("New tab in current folder", async () => await AddTabHereAsync()));
         actions.Children.Add(add);
-        actions.Children.Add(Button("New…", "Select shell and starting folder", async () => await ConfigureAsync(false)));
-        splitButton = Button("Split", "Choose a split direction", ShowSplitMenu);
+        actions.Children.Add(more);
+        splitButton = IconButton("◫", "Split terminal", ShowSplitMenu);
         actions.Children.Add(splitButton);
-        actions.Children.Add(Button("Find", "Search terminal output", ShowSearch));
-        actions.Children.Add(Button("Commands", "Command palette", async () => await ShowPaletteAsync()));
-        actions.Children.Add(Button("Settings", "Terminal defaults", async () => await ConfigureAsync(true)));
+        var findButton = IconButton("⌕", "Search terminal output", ShowSearch);
+        var paletteButton = IconButton("⌘", "Command palette", async () => await ShowPaletteAsync());
+        actions.Children.Add(findButton);
+        actions.Children.Add(paletteButton);
+        newMenu.Items.Add(MenuAction("Find in output", ShowSearch));
+        newMenu.Items.Add(MenuAction("Command palette", async () => await ShowPaletteAsync()));
+        SizeChanged += (_, args) =>
+        {
+            findButton.IsVisible = args.NewSize.Width >= 440;
+            paletteButton.IsVisible = args.NewSize.Width >= 520;
+        };
+        actions.Children.Add(IconButton("⚙", "Settings", async () => await ConfigureAsync(true)));
+        if (OperatingSystem.IsWindows())
+        {
+            actions.Children.Add(IconButton("−", "Minimize", () => WindowState = WindowState.Minimized));
+            actions.Children.Add(IconButton("□", "Maximize or restore", () => WindowState = WindowState == WindowState.Maximized
+                ? WindowState.Normal : WindowState.Maximized));
+            actions.Children.Add(IconButton("×", "Close window", Close));
+        }
         DockPanel.SetDock(actions, Dock.Right);
         chrome.Children.Add(actions);
-        chrome.Children.Add(new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto, Content = tabBar });
+        var tabsScroll = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = tabBar };
+        WindowDecorationProperties.SetElementRole(tabsScroll, WindowDecorationsElementRole.User);
+        chrome.Children.Add(tabsScroll);
 
         searchBar.Children.Add(query);
-        searchBar.Children.Add(Button("Previous", "Previous match", () => Search(false)));
-        searchBar.Children.Add(Button("Next", "Next match", () => Search(true)));
-        searchBar.Children.Add(Button("Close", "Close search", HideSearch));
+        searchBar.Children.Add(IconButton("↑", "Previous match", () => Search(false)));
+        searchBar.Children.Add(IconButton("↓", "Next match", () => Search(true)));
+        searchBar.Children.Add(IconButton("×", "Close search", HideSearch));
         searchBar.Children.Add(searchStatus);
-        searchBar.Margin = new Thickness(8, 0, 8, 5);
+        searchBar.Margin = new Thickness(12, 4);
         query.KeyDown += (_, args) =>
         {
             if (args.Key == Key.Enter)
@@ -112,12 +160,17 @@ internal sealed class TerminalWindow : Window
         };
 
         var root = new DockPanel();
-        DockPanel.SetDock(chrome, Dock.Top);
+        var header = Surface(chrome, new Thickness(0, 0, 0, 1));
+        DockPanel.SetDock(header, Dock.Top);
         DockPanel.SetDock(searchBar, Dock.Top);
-        root.Children.Add(chrome);
+        var footer = MakeStatusBar();
+        DockPanel.SetDock(footer, Dock.Bottom);
+        root.Children.Add(header);
         root.Children.Add(searchBar);
+        root.Children.Add(footer);
         root.Children.Add(sessions);
         Content = root;
+        UpdateStatus();
         AddHandler(PointerWheelChangedEvent, (_, args) =>
         {
             if (OperatingSystem.IsWindows() && args.KeyModifiers == (KeyModifiers.Control | KeyModifiers.Shift) && args.Delta.Y != 0)
@@ -148,6 +201,56 @@ internal sealed class TerminalWindow : Window
         ToolTip.SetTip(button, tip);
         button.Click += (_, _) => click();
         return button;
+    }
+
+    private static Button IconButton(string glyph, string tooltip, Action click)
+    {
+        var button = Button(glyph, tooltip, click);
+        button.Classes.Add("ginga-icon");
+        button.Width = 29;
+        button.FontSize = 16;
+        button.VerticalAlignment = VerticalAlignment.Center;
+        Avalonia.Automation.AutomationProperties.SetName(button, tooltip);
+        return button;
+    }
+
+    private static TextBlock StatusText()
+    {
+        var label = new TextBlock { FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+        label[!TextBlock.ForegroundProperty] = GingaTheme.Color("Muted");
+        return label;
+    }
+
+    private static Border Surface(Control child, Thickness border)
+    {
+        var result = new Border { Child = child, BorderThickness = border };
+        result[!Border.BackgroundProperty] = GingaTheme.Color("Surface");
+        result[!Border.BorderBrushProperty] = GingaTheme.Color("Border");
+        return result;
+    }
+
+    private Border MakeStatusBar()
+    {
+        var version = StatusText();
+        version.Text = "v" + typeof(TerminalWindow).Assembly.GetName().Version?.ToString(3);
+        var footer = new DockPanel { Height = 24, Margin = new Thickness(10, 0), LastChildFill = false };
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12,
+            Children = { sessionEncoding, sessionGrid, version } };
+        DockPanel.SetDock(right, Dock.Right);
+        footer.Children.Add(right);
+        footer.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12,
+            Children = { sessionStatus, sessionShell } });
+        return Surface(footer, new Thickness(0, 1, 0, 0));
+    }
+
+    private void UpdateStatus()
+    {
+        var pane = activePane;
+        sessionStatus.Text = pane is null ? "No session" : "●  " + pane.SessionStatus;
+        sessionStatus[!TextBlock.ForegroundProperty] = GingaTheme.Color(pane?.SessionStatus == "Local session" ? "Success" : "Muted");
+        sessionShell.Text = pane?.ShellName;
+        sessionEncoding.Text = pane?.TerminalEncoding;
+        sessionGrid.Text = pane?.GridSize;
     }
 
     private string DefaultDirectory
@@ -187,8 +290,8 @@ internal sealed class TerminalWindow : Window
     {
         var pane = MakePane(profile, directory);
         var view = new Grid();
-        view.Children.Add(pane);
         var tab = new SessionTab(view, pane, profile, directory, $"{profile.Name} {++tabNumber}");
+        view.Children.Add(FramePane(tab, pane));
         tabs.Add(tab);
         sessions.Children.Add(view);
         SelectTab(tab);
@@ -197,6 +300,11 @@ internal sealed class TerminalWindow : Window
     private TerminalPane MakePane(ShellProfile profile, string directory)
     {
         var pane = new TerminalPane(settings.ApplyShellOverrides(profile), directory, settings);
+        pane.PresentationChanged += () =>
+        {
+            if (activePane == pane)
+                UpdateStatus();
+        };
         pane.ShellExited += () => CloseExitedPane(pane);
         pane.FindRequested += () =>
         {
@@ -223,7 +331,7 @@ internal sealed class TerminalWindow : Window
     private void SelectTab(SessionTab tab)
     {
         active = tab;
-        splitButton.Content = tab.Second is null ? "Split" : "Close split";
+        ToolTip.SetTip(splitButton, tab.Second is null ? "Split terminal" : "Close split");
         foreach (var item in tabs)
             item.View.IsVisible = item == active;
         RefreshTabs();
@@ -232,7 +340,84 @@ internal sealed class TerminalWindow : Window
         activePane.FocusInput();
     }
 
-    private void UpdateTitle() => Title = activePane?.ShellTitle is { } title ? $"{title} — Ginga" : "Ginga";
+    private void UpdateTitle()
+    {
+        Title = activePane?.ShellTitle is { } title ? $"{title} — Ginga" : "Ginga";
+        foreach (var tab in tabs)
+        {
+            foreach (var (pane, frame) in tab.Frames)
+            {
+                if (pane == activePane)
+                    frame.Classes.Add("active");
+                else
+                    frame.Classes.Remove("active");
+            }
+        }
+        UpdateStatus();
+    }
+
+    private Border FramePane(SessionTab tab, TerminalPane pane)
+    {
+        var frame = new Border { Child = pane, BorderThickness = new Thickness(2, 0, 0, 0) };
+        frame.Classes.Add("ginga-pane");
+        tab.Frames.Add(pane, frame);
+        var outputMenu = new ContextMenu();
+        outputMenu.Items.Add(MenuAction("Copy", async () => await pane.CopyOutputAsync()));
+        outputMenu.Items.Add(MenuAction("Paste", async () => await pane.PasteInputAsync()));
+        outputMenu.Items.Add(MenuAction("Select all", pane.SelectAllOutput));
+        outputMenu.Items.Add(MenuAction("Find", ShowSearch));
+        outputMenu.Opening += (_, _) => ((MenuItem)outputMenu.Items[0]!).IsEnabled = pane.HasOutputSelection;
+        frame.AddHandler(KeyDownEvent, (_, args) =>
+        {
+            if (args.Key == Key.Apps)
+            {
+                pane.FocusInput();
+                outputMenu.Open(frame);
+                args.Handled = true;
+            }
+        }, RoutingStrategies.Tunnel);
+        frame.AddHandler(PointerPressedEvent, (_, args) =>
+        {
+            if (!pane.ApplicationTracksMouse && args.KeyModifiers == (OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control)
+                && args.GetCurrentPoint(frame).Properties.PointerUpdateKind == PointerUpdateKind.RightButtonPressed)
+            {
+                pane.FocusInput();
+                outputMenu.Open(frame);
+                args.Handled = true;
+            }
+        }, RoutingStrategies.Tunnel);
+        return frame;
+    }
+
+    private void UpdatePaneHeaders(SessionTab tab)
+    {
+        foreach (var (pane, frame) in tab.Frames)
+        {
+            if (tab.Second is null)
+            {
+                if (frame.Child is DockPanel previous)
+                    previous.Children.Remove(pane);
+                frame.Child = pane;
+                continue;
+            }
+            if (frame.Child is DockPanel)
+                continue;
+            frame.Child = null;
+            var title = StatusText();
+            title.Text = pane.ShellName;
+            var bar = new DockPanel { Height = 30, Margin = new Thickness(8, 0, 4, 0) };
+            var close = IconButton("×", $"Close {pane.ShellName} pane", () => CloseSplitPane(tab, pane));
+            DockPanel.SetDock(close, Dock.Right);
+            bar.Children.Add(close);
+            bar.Children.Add(title);
+            var wrapper = new DockPanel();
+            var header = Surface(bar, new Thickness(0, 0, 0, 1));
+            DockPanel.SetDock(header, Dock.Top);
+            wrapper.Children.Add(header);
+            wrapper.Children.Add(pane);
+            frame.Child = wrapper;
+        }
+    }
 
     private void ToggleFullScreen()
     {
@@ -260,9 +445,9 @@ internal sealed class TerminalWindow : Window
         foreach (var item in tabs)
         {
             var header = new StackPanel { Orientation = Orientation.Horizontal };
-            var select = Button(item.Name, item.Directory, () => SelectTab(item));
-            if (item == active)
-                select.Classes.Add("accent");
+            var shellIcon = item.Profile.Name switch { "PowerShell" => "›_", "Command Prompt" => "▣", _ => "$" };
+            var select = Button($"{shellIcon}  {item.Name}", item.Directory, () => SelectTab(item));
+            select.Classes.Add("ginga-icon");
             int index = tabs.IndexOf(item);
             var menu = new ContextMenu();
             menu.Items.Add(MenuAction("Rename…", async () => await RenameTabAsync(item)));
@@ -270,8 +455,14 @@ internal sealed class TerminalWindow : Window
             menu.Items.Add(MenuAction("Move right", () => MoveTab(item, 1), index < tabs.Count - 1));
             select.ContextMenu = menu;
             header.Children.Add(select);
-            header.Children.Add(Button("×", $"Close {item.Name}", () => CloseTab(item)));
-            tabBar.Children.Add(header);
+            header.Children.Add(IconButton("×", $"Close {item.Name}", () => CloseTab(item)));
+            var tabFrame = new Border { BorderThickness = new Thickness(0, 2, 0, 0), Child = header };
+            tabFrame.Classes.Add("ginga-tab");
+            if (item == active)
+                tabFrame.Classes.Add("active");
+            tabBar.Children.Add(tabFrame);
+            if (item == active)
+                Avalonia.Threading.Dispatcher.UIThread.Post(tabFrame.BringIntoView, Avalonia.Threading.DispatcherPriority.Loaded);
         }
 
     }
@@ -336,7 +527,7 @@ internal sealed class TerminalWindow : Window
             active = null;
             activePane = null;
             UpdateTitle();
-            splitButton.Content = "Split";
+            ToolTip.SetTip(splitButton, "Split terminal");
         }
         else
             SelectTab(active == tab ? tabs[Math.Min(index, tabs.Count - 1)] : active!);
@@ -381,20 +572,23 @@ internal sealed class TerminalWindow : Window
     {
         var survivor = tab.First == pane ? tab.Second! : tab.First;
         pane.CloseSession();
+        var survivorFrame = tab.Frames[survivor];
+        tab.Frames.Remove(pane);
         for (int i = tab.View.Children.Count - 1; i >= 0; i--)
         {
-            if (tab.View.Children[i] != survivor)
+            if (tab.View.Children[i] != survivorFrame)
                 tab.View.Children.RemoveAt(i);
         }
-        Grid.SetColumn(survivor, 0);
-        Grid.SetRow(survivor, 0);
+        Grid.SetColumn(survivorFrame, 0);
+        Grid.SetRow(survivorFrame, 0);
         tab.View.ColumnDefinitions.Clear();
         tab.View.RowDefinitions.Clear();
         tab.First = tab.FocusedPane = survivor;
         tab.Second = null;
+        UpdatePaneHeaders(tab);
         if (active == tab)
         {
-            splitButton.Content = "Split";
+            ToolTip.SetTip(splitButton, "Split terminal");
             activePane = survivor;
             UpdateTitle();
             survivor.FocusInput();
@@ -420,9 +614,14 @@ internal sealed class TerminalWindow : Window
             return;
         var pane = MakePane(tab.Profile, tab.Directory);
         tab.Second = pane;
-        splitButton.Content = "Close split";
+        ToolTip.SetTip(splitButton, "Close split");
+        var frame = FramePane(tab, pane);
         var splitter = new GridSplitter { ResizeBehavior = GridResizeBehavior.PreviousAndNext,
-            Background = Avalonia.Media.Brush.Parse("#586762"), MinWidth = 5, MinHeight = 5 };
+            Background = Brushes.Transparent, MinWidth = 5, MinHeight = 5 };
+        var divider = new Border { IsHitTestVisible = false };
+        divider[!Border.BackgroundProperty] = GingaTheme.Color("Border");
+        splitter.Template = new Avalonia.Controls.Templates.FuncControlTemplate<GridSplitter>((_, _) =>
+            new Border { Background = Brushes.Transparent, Child = divider });
         if (orientation == Orientation.Horizontal)
         {
             tab.View.ColumnDefinitions = new ColumnDefinitions("*,5,*");
@@ -430,7 +629,9 @@ internal sealed class TerminalWindow : Window
                 tab.View.ColumnDefinitions[index].MinWidth = 45;
             splitter.ResizeDirection = GridResizeDirection.Columns;
             Grid.SetColumn(splitter, 1);
-            Grid.SetColumn(pane, 2);
+            divider.Width = 1;
+            divider.HorizontalAlignment = HorizontalAlignment.Center;
+            Grid.SetColumn(frame, 2);
         }
         else
         {
@@ -439,10 +640,13 @@ internal sealed class TerminalWindow : Window
                 tab.View.RowDefinitions[index].MinHeight = 42;
             splitter.ResizeDirection = GridResizeDirection.Rows;
             Grid.SetRow(splitter, 1);
-            Grid.SetRow(pane, 2);
+            divider.Height = 1;
+            divider.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetRow(frame, 2);
         }
         tab.View.Children.Add(splitter);
-        tab.View.Children.Add(pane);
+        tab.View.Children.Add(frame);
+        UpdatePaneHeaders(tab);
         activePane = tab.FocusedPane = pane;
         UpdateTitle();
         pane.FocusInput();
@@ -605,6 +809,8 @@ internal sealed class TerminalWindow : Window
         var directory = new TextBox { Text = DefaultDirectory };
         var font = new TextBox { Text = settings.FontFamily };
         var size = new NumericUpDown { Minimum = 9, Maximum = 32, Value = settings.FontSize };
+        var theme = new ComboBox { ItemsSource = GingaTheme.Themes.Select(item => item.Name).ToArray(),
+            SelectedItem = GingaTheme.Resolve(settings.Theme).Name };
         var light = new CheckBox { Content = "Light terminal", IsChecked = settings.Light };
         var arguments = new TextBox { AcceptsReturn = true, MinHeight = 55, MaxHeight = 95, PlaceholderText = "One argument per line. Blank uses defaults." };
         var environment = new TextBox { AcceptsReturn = true, MinHeight = 55, MaxHeight = 95, PlaceholderText = "NAME=value, one per line" };
@@ -619,6 +825,8 @@ internal sealed class TerminalWindow : Window
             fields.Children.Add(new TextBlock { Text = "Font family and size" });
             fields.Children.Add(font);
             fields.Children.Add(size);
+            fields.Children.Add(new TextBlock { Text = "Application theme" });
+            fields.Children.Add(theme);
             fields.Children.Add(light);
             fields.Children.Add(new TextBlock { Text = "Appearance changes apply to newly opened panes." });
             fields.Children.Add(new TextBlock { Text = "Arguments for selected shell" });
@@ -687,9 +895,14 @@ internal sealed class TerminalWindow : Window
                 var overrides = new Dictionary<string, ShellOverrides>(settings.Shells ?? []);
                 overrides[selected.Name] = new(args.Length == 0 ? null : args, variables);
                 var updated = settings with { FontFamily = font.Text, FontSize = (int)(size.Value ?? 13),
-                    Light = light.IsChecked == true, Profile = selected.Name, Directory = directory.Text, Shells = overrides };
+                    Light = light.IsChecked == true, Profile = selected.Name, Directory = directory.Text, Shells = overrides, Theme = theme.SelectedItem as string };
                 if (!SaveSettings(updated, error))
                     return;
+                var updatedTheme = GingaTheme.Resolve(updated.Theme);
+                updatedTheme.Apply(this);
+                foreach (var tab in tabs)
+                    foreach (var pane in tab.Frames.Keys)
+                        pane.ApplyTheme(updatedTheme);
             }
             else
                 AddTab(selected, directory.Text!);

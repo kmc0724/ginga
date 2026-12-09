@@ -17,7 +17,7 @@ namespace Ginga;
 
 internal sealed class TerminalPane : UserControl
 {
-    private const double PaddingSize = 16;
+    private const double PaddingSize = 12;
     private static readonly IBrush SelectionForeground = Brush.Parse("#FFFFFF");
     private IBrush selectionBackground;
     private TerminalInteraction interaction;
@@ -47,12 +47,20 @@ internal sealed class TerminalPane : UserControl
         IsHitTestVisible = false
     };
     private readonly double cellWidth;
-    private readonly IBrush themeBackground;
+    private IBrush themeBackground;
+    private readonly bool lightTerminal;
     private int? appliedForeground;
     private int? appliedBackground;
     private readonly ShellProfile profile;
     private readonly string directory;
     public string? ShellTitle => screen.ReportedTitle;
+    public string ShellName => profile.Name;
+    public string SessionStatus => shellFinished ? (shellFailed ? "Shell error" : "Exited")
+        : shell is not null ? "Local session" : "Starting";
+    public string GridSize => $"{screen.Columns} × {screen.Rows}";
+    public string TerminalEncoding => Encoding.UTF8.WebName.ToUpperInvariant();
+    public event Action? PresentationChanged;
+    private bool shellFailed;
     public event Action? ShellTitleChanged;
     public event Action? FindRequested;
     public event Action? ShellExited;
@@ -94,10 +102,12 @@ internal sealed class TerminalPane : UserControl
         display.FontSize = settings.FontSize;
         display.LineHeight = settings.FontSize + 6;
         display.FontFamily = new FontFamily(settings.FontFamily);
-        display.Foreground = settings.Light ? Brush.Parse("#202826") : Brush.Parse("#DCE6E3");
+        lightTerminal = settings.Light;
+        var theme = GingaTheme.Resolve(settings.Theme);
+        display.Foreground = Brush.Parse(lightTerminal ? "#202826" : theme.Text);
         cellWidth = new FormattedText("M", CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
             new Typeface(display.FontFamily), display.FontSize, display.Foreground).Width;
-        Background = themeBackground = Brush.Parse(settings.Light ? "#F6F5F0" : "#141C1B");
+        Background = themeBackground = Brush.Parse(lightTerminal ? "#F6F5F0" : theme.Background);
         pendingHangul.FontFamily = display.FontFamily;
         pendingHangul.FontSize = display.FontSize;
         pendingHangul.Foreground = display.Foreground;
@@ -575,6 +585,20 @@ internal sealed class TerminalPane : UserControl
         static byte Level(int component) => (byte)(component == 0 ? 0 : 55 + component * 40);
     }
 
+    public void ApplyTheme(GingaTheme theme)
+    {
+        if (!lightTerminal)
+        {
+            themeBackground = Brush.Parse(theme.Background);
+            display.Foreground = Brush.Parse(theme.Text);
+            if (appliedBackground is null)
+                pendingHangul.Background = Background = themeBackground;
+            if (appliedForeground is null)
+                pendingHangul.Foreground = inputBox.Foreground = display.Foreground;
+        }
+        RenderScreen();
+    }
+
     private void RenderScreen()
     {
         if (appliedForeground != screen.DefaultForeground)
@@ -741,6 +765,7 @@ internal sealed class TerminalPane : UserControl
             preservedSelection = selected;
         RenderScreen();
         ResizeShell();
+        PresentationChanged?.Invoke();
     }
 
     private void ResizeShell()
@@ -778,6 +803,7 @@ internal sealed class TerminalPane : UserControl
             }
 
             shell = connection;
+            PresentationChanged?.Invoke();
             if (columns != screen.Columns || rows != screen.Rows)
                 ResizeShell();
             using var reader = new StreamReader(connection.ReaderStream, Encoding.UTF8, leaveOpen: true);
@@ -825,6 +851,7 @@ internal sealed class TerminalPane : UserControl
             {
                 closeOnExit = false;
                 shellFinished = true;
+                shellFailed = true;
                 terminalCaret.IsVisible = false;
                 ToolTip.SetTip(this, "Shell error");
                 display.Inlines?.Clear();
@@ -836,6 +863,7 @@ internal sealed class TerminalPane : UserControl
         {
             renderTimer.Stop();
             shell = null;
+            PresentationChanged?.Invoke();
         }
         if (closeOnExit && !closed)
             ShellExited?.Invoke();
@@ -1185,6 +1213,11 @@ internal sealed class TerminalPane : UserControl
         Color background = ((ISolidColorBrush)(style.Background is int bg ? ColorBrush(bg) : Background!)).Color;
         return style.Reverse ? (background, foreground) : (foreground, background);
     }
+
+    public bool HasOutputSelection => HasSelection;
+    public bool ApplicationTracksMouse => screen.MouseMode != 0;
+    public Task CopyOutputAsync() => HandleClipboardAsync(Key.C);
+    public Task PasteInputAsync() => HandleClipboardAsync(Key.V);
 
     public async Task CopyAsAsync(bool singleLine = false, bool ansi = false, bool rich = false)
     {
